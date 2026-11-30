@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -37,6 +38,11 @@ type observedQueue struct {
 	eventType  string
 	triggerRef types.NamespacedName
 	triggerGVK schema.GroupVersionKind
+}
+
+type observedPriorityQueue struct {
+	*observedQueue
+	priorityQueue priorityqueue.PriorityQueue[reconcile.Request]
 }
 
 // NewObservedEventHandler creates an ObservedEventHandler
@@ -82,9 +88,8 @@ func (h *ObservedEventHandler) observedQueue(
 	eventType string,
 	trigger client.Object,
 	q workqueue.TypedRateLimitingInterface[reconcile.Request],
-) *observedQueue {
-	// trigger client.Object
-	return &observedQueue{
+) workqueue.TypedRateLimitingInterface[reconcile.Request] {
+	observed := &observedQueue{
 		TypedRateLimitingInterface: q,
 		handler:                    h,
 		eventType:                  eventType,
@@ -92,11 +97,27 @@ func (h *ObservedEventHandler) observedQueue(
 		triggerRef: client.ObjectKeyFromObject(trigger),
 		triggerGVK: libmeta.MustGVKForObject(trigger, h.scheme),
 	}
+	// Handlers need the priority interface to deprioritize initial-list and unchanged events.
+	if pq, ok := q.(priorityqueue.PriorityQueue[reconcile.Request]); ok {
+		return &observedPriorityQueue{observedQueue: observed, priorityQueue: pq}
+	}
+	return observed
 }
 
 func (q *observedQueue) Add(item reconcile.Request) {
 	q.observeEvent(item)
 	q.TypedRateLimitingInterface.Add(item)
+}
+
+func (q *observedPriorityQueue) AddWithOpts(opts priorityqueue.AddOpts, items ...reconcile.Request) {
+	for _, item := range items {
+		q.observeEvent(item)
+	}
+	q.priorityQueue.AddWithOpts(opts, items...)
+}
+
+func (q *observedPriorityQueue) GetWithPriority() (reconcile.Request, int, bool) {
+	return q.priorityQueue.GetWithPriority()
 }
 
 // logs an event trigger
