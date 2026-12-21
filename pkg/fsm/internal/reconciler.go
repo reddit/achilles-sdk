@@ -190,7 +190,7 @@ func (r *fsmReconciler[T, Obj]) Reconcile(ctx context.Context, req ctrl.Request)
 }
 
 // ownership reports whether this instance may reconcile the requested object, reading it only when
-// the controller is sharded.
+// the controller is sharded. If ownership has moved, drop the local gauges for the object.
 //
 // A deleted object is treated as owned: its shard value is gone, so no instance can claim it, and
 // what remains to do is each instance discarding its own record of the object.
@@ -205,7 +205,21 @@ func (r *fsmReconciler[T, Obj]) ownership(ctx context.Context, req ctrl.Request)
 	} else if err != nil {
 		return shard.Owned, fmt.Errorf("getting %T to resolve its shard: %w", obj, err)
 	}
-	return shard.Check(ctx, obj), nil
+	ownership := shard.Check(ctx, obj)
+	if ownership != shard.Owned {
+		// A label change can move an object without a delete event. Only its
+		// current owner should export its state, even while a lease is pending.
+		r.deleteObjectGauges(obj)
+	}
+	return ownership, nil
+}
+
+func (r *fsmReconciler[T, Obj]) deleteObjectGauges(obj Obj) {
+	r.metrics.DeleteReadiness(obj)
+	r.metrics.DeleteSuspend(obj)
+	for _, conditionType := range r.reconcilerOptions.MetricsOptions.ConditionTypes {
+		r.metrics.DeleteCondition(obj, conditionType)
+	}
 }
 
 // reconcile the object through a sequence of FSM states
@@ -240,14 +254,9 @@ func (r *fsmReconciler[T, Obj]) reconcile(
 
 		obj.SetName(req.Name)
 		obj.SetNamespace(req.Namespace)
-		r.metrics.DeleteReadiness(obj)
+		r.deleteObjectGauges(obj)
 		r.metrics.DeleteEvent(obj)
-		r.metrics.DeleteSuspend(obj)
 		r.metrics.DeleteProcessingStartTimes(obj)
-
-		for _, conditionType := range r.reconcilerOptions.MetricsOptions.ConditionTypes {
-			r.metrics.DeleteCondition(obj, conditionType)
-		}
 
 		return nil, nil, types.DoneResult()
 	} else if err != nil {
