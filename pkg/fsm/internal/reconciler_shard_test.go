@@ -219,3 +219,66 @@ func TestReconcileWithoutShardingReconcilesEverything(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, conditionTypes(t, c, obj), reconciledCondition)
 }
+
+func TestReconcileDropsGaugesAfterShardHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   string
+		pending bool
+	}{
+		{"other shard", "b", false},
+		{"label removed", "", false},
+		{"lease pending", "a", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := claimWithValue("a")
+			r, c := shardedReconciler(t, obj)
+			reg := prometheus.NewRegistry()
+			r.metrics = metrics.MustMakeMetrics(scheme, reg)
+			r.metrics.InitializeForGVK(meta.MustGVKForObject(obj, scheme))
+			r.reconcilerOptions.MetricsOptions.ConditionTypes = []api.ConditionType{reconciledCondition}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+
+			assertGauges := func(readiness, suspended int) {
+				t.Helper()
+				families, err := reg.Gather()
+				require.NoError(t, err)
+				counts := map[string]int{}
+				for _, family := range families {
+					counts[family.GetName()] = len(family.Metric)
+				}
+				assert.Equal(t, readiness, counts["achilles_resource_readiness"])
+				assert.Equal(t, suspended, counts["achilles_object_suspended"])
+			}
+
+			owned := shardedContext(t, true)
+			_, err := r.Reconcile(owned, req)
+			require.NoError(t, err)
+			assertGauges(8, 1) // four statuses each for Ready and Reconciled
+
+			setShard := func(value string) {
+				t.Helper()
+				current := &testv1alpha1.TestClaim{}
+				require.NoError(t, c.Get(owned, req.NamespacedName, current))
+				current.SetLabels(claimWithValue(value).GetLabels())
+				require.NoError(t, c.Update(owned, current))
+			}
+
+			ctx := owned
+			if tc.pending {
+				ctx = shardedContext(t, false)
+			} else {
+				setShard(tc.value)
+			}
+			res, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, tc.pending, !res.IsZero())
+			assertGauges(0, 0)
+
+			setShard("a")
+			_, err = r.Reconcile(owned, req)
+			require.NoError(t, err)
+			assertGauges(8, 1)
+		})
+	}
+}
