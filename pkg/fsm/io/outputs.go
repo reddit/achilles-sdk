@@ -40,7 +40,7 @@ func ApplyOutputSet[T any, Obj apitypes.FSMResource[T]](
 	}
 
 	// apply managed resource refs to status
-	// NOTE: do this after ensuring the manage resource objects to prevent adding a managed resource ref for an
+	// NOTE: do this after ensuring the managed resource objects to prevent adding a managed resource ref for an
 	// object that wasn't created successfully
 	if err := applyManagedResourceRefs(ctx, log, c, scheme, obj, out); err != nil {
 		return fmt.Errorf("applying managed resource refs: %w", err)
