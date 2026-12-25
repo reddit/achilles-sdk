@@ -94,12 +94,20 @@ func (r *fsmReconciler[T, Obj]) Reconcile(ctx context.Context, req ctrl.Request)
 	startedAt := time.Now()
 	defer func() { log.Debugf("finished reconcile in %s", time.Since(startedAt)) }()
 
-	// Resolved before anything below records against the object. Every instance is notified of
-	// every object, so an instance that will not reconcile this one must leave no trace of it,
-	// or the fleet would report each object once per instance.
-	ownership, err := r.ownership(ctx, req)
-	if err != nil {
-		return ctrl.Result{}, err
+	// Check ownership on the same snapshot that the state machine will process. A second
+	// cache read could return a different shard's object under the same name.
+	observed := Obj(new(T))
+	ownership := shard.Owned
+	if err := r.client.Get(ctx, req.NamespacedName, observed); k8serrors.IsNotFound(err) {
+		// Each instance still needs to clean up its own record of a deleted object.
+		observed = nil
+	} else if err != nil {
+		return ctrl.Result{}, fmt.Errorf("getting %T: %w", observed, err)
+	} else {
+		ownership = shard.Check(ctx, observed)
+		if ownership != shard.Owned {
+			r.deleteObjectGauges(observed)
+		}
 	}
 	switch ownership {
 	case shard.NotManaged:
@@ -126,6 +134,11 @@ func (r *fsmReconciler[T, Obj]) Reconcile(ctx context.Context, req ctrl.Request)
 				}
 				return
 			}
+			// The fallback read can see a replacement or a shard handoff.
+			if shard.Check(ctx, obj) != shard.Owned {
+				r.deleteObjectGauges(obj)
+				return
+			}
 		}
 
 		// record status condition metric for custom condition types
@@ -146,7 +159,7 @@ func (r *fsmReconciler[T, Obj]) Reconcile(ctx context.Context, req ctrl.Request)
 		r.metrics.RecordReadiness(obj)
 	}()
 
-	obj, conditions, result := r.reconcile(ctx, req, log)
+	obj, conditions, result := r.reconcile(ctx, req, log, observed)
 	if obj == nil {
 		return result.Get(log)
 	}
@@ -189,31 +202,6 @@ func (r *fsmReconciler[T, Obj]) Reconcile(ctx context.Context, req ctrl.Request)
 	return result.Get(log)
 }
 
-// ownership reports whether this instance may reconcile the requested object, reading it only when
-// the controller is sharded. If ownership has moved, drop the local gauges for the object.
-//
-// A deleted object is treated as owned: its shard value is gone, so no instance can claim it, and
-// what remains to do is each instance discarding its own record of the object.
-func (r *fsmReconciler[T, Obj]) ownership(ctx context.Context, req ctrl.Request) (shard.Ownership, error) {
-	if !shard.Enabled(ctx) {
-		return shard.Owned, nil
-	}
-
-	obj := Obj(new(T))
-	if err := r.client.Get(ctx, req.NamespacedName, obj); k8serrors.IsNotFound(err) {
-		return shard.Owned, nil
-	} else if err != nil {
-		return shard.Owned, fmt.Errorf("getting %T to resolve its shard: %w", obj, err)
-	}
-	ownership := shard.Check(ctx, obj)
-	if ownership != shard.Owned {
-		// A label change can move an object without a delete event. Only its
-		// current owner should export its state, even while a lease is pending.
-		r.deleteObjectGauges(obj)
-	}
-	return ownership, nil
-}
-
 func (r *fsmReconciler[T, Obj]) deleteObjectGauges(obj Obj) {
 	r.metrics.DeleteReadiness(obj)
 	r.metrics.DeleteSuspend(obj)
@@ -228,9 +216,9 @@ func (r *fsmReconciler[T, Obj]) reconcile(
 	ctx context.Context,
 	req ctrl.Request,
 	log *zap.SugaredLogger,
+	obj Obj,
 ) (Obj, api.Conditioned, types.Result) {
-	obj := Obj(new(T))
-	if err := r.client.Get(ctx, req.NamespacedName, obj); k8serrors.IsNotFound(err) {
+	if obj == nil {
 		// object not found, meaning that it has been deleted (not merely in terminating state)
 
 		if r.reconcilerOptions.CreateIfNotFound {
@@ -252,6 +240,7 @@ func (r *fsmReconciler[T, Obj]) reconcile(
 		// deregister metrics for deleted objects (to keep metrics cardinality count from monotonically increasing over an application's lifetime)
 		r.metrics.DeleteTrigger(req.NamespacedName, r.name)
 
+		obj = Obj(new(T))
 		obj.SetName(req.Name)
 		obj.SetNamespace(req.Namespace)
 		r.deleteObjectGauges(obj)
@@ -259,8 +248,6 @@ func (r *fsmReconciler[T, Obj]) reconcile(
 		r.metrics.DeleteProcessingStartTimes(obj)
 
 		return nil, nil, types.DoneResult()
-	} else if err != nil {
-		return nil, nil, types.ErrorResult(fmt.Errorf("getting %T: %w", obj, err))
 	}
 
 	isSuspended := meta.HasSuspendLabel(obj)

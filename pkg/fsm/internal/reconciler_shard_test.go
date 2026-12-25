@@ -11,6 +11,8 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
 	"go.uber.org/zap/zaptest/observer"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -118,6 +120,43 @@ func conditionTypes(t *testing.T, c client.Client, obj *testv1alpha1.TestClaim) 
 		types = append(types, condition.Type)
 	}
 	return types
+}
+
+// missingFirstRead simulates a replacement appearing in the informer cache after a miss.
+type missingFirstRead struct {
+	client.Client
+	missed bool
+}
+
+func (c *missingFirstRead) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if !c.missed {
+		c.missed = true
+		return k8serrors.NewNotFound(schema.GroupResource{Resource: "testclaims"}, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcileSkipsReplacementOnAnotherShard(t *testing.T) {
+	obj := claimWithValue("b")
+	r, c := shardedReconciler(t, obj)
+	r.client.Client = &missingFirstRead{Client: c}
+	reg := prometheus.NewRegistry()
+	r.metrics = metrics.MustMakeMetrics(scheme, reg)
+	r.metrics.InitializeForGVK(meta.MustGVKForObject(obj, scheme))
+
+	res, err := r.Reconcile(shardedContext(t, true), reconcile.Request{
+		NamespacedName: client.ObjectKeyFromObject(obj),
+	})
+
+	require.NoError(t, err)
+	assert.True(t, res.IsZero())
+	assert.NotContains(t, conditionTypes(t, c, obj), reconciledCondition)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		assert.NotEqual(t, "achilles_resource_readiness", family.GetName())
+		assert.NotEqual(t, "achilles_object_suspended", family.GetName())
+	}
 }
 
 // Every instance is notified of every object, so an instance that does not serve an object's value
