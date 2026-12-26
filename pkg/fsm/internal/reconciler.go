@@ -174,19 +174,22 @@ func (r *fsmReconciler[T, Obj]) Reconcile(ctx context.Context, req ctrl.Request)
 		persistedObj = obj
 	}
 
+	res, err = result.Get(log)
+
 	// For FSMs with finalizer states, remove finalizer when finalizer states have been completed.
+	// A done result that requeues has not completed them: without the finalizer there is no object left to requeue.
 	// NB: If the object has a non-zero deletion timestamp, its finalizer states are guaranteed to be processed
 	// But this invariant relies on the object never being fetched from the server mid-reconcile,
 	// which can lead to `meta.WasDeleted(obj) == true` and `result.IsDone()` without the finalizer states
 	// having been processed (if, for instance, an external actor deletes the object after `r.reconcile(ctx, req)`
 	// and before this condition.
-	if meta.WasDeleted(obj) && r.finalizerState != nil && result.IsDone() {
+	if meta.WasDeleted(obj) && r.finalizerState != nil && result.IsDone() && res.IsZero() {
 		if err := meta.RemoveFinalizer(ctx, r.apiClient, obj, finalizerKey); err != nil {
 			return ctrl.Result{}, fmt.Errorf("removing FSM finalizer: %w", err)
 		}
 	}
 
-	return result.Get(log)
+	return res, err
 }
 
 // ownership reports whether this instance may reconcile the requested object, reading it only when
