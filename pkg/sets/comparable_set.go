@@ -94,7 +94,7 @@ func (s *ComparableSet[K]) Union(other *ComparableSet[K]) *ComparableSet[K] {
 	return result
 }
 
-// Intersection returns a new set which includes the item in BOTH s1 and s2.
+// Intersection returns a new set which includes the items in BOTH s1 and s2.
 // The elements of the returned set are sourced from the receiver.
 // For example:
 // s1 = {a1, a2}
