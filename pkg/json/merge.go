@@ -28,8 +28,12 @@ func MergeAPIExtensionsJSON(a, b *apiextensionsv1.JSON) (*apiextensionsv1.JSON, 
 		}
 	}
 
-	// overwrite aMap with values from bMap
-	maps.Copy(aMap, bMap)
+	// Unmarshalling JSON null resets aMap to nil, so it cannot receive keys.
+	if aMap == nil && len(bMap) > 0 {
+		aMap = bMap
+	} else {
+		maps.Copy(aMap, bMap)
+	}
 	helmValuesJSON, err := json.Marshal(aMap)
 	if err != nil {
 		return nil, fmt.Errorf("marshalling merged maps: %w", err)
