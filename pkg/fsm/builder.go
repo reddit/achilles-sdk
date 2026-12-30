@@ -64,6 +64,7 @@ type Builder[T any, Obj apitypes.FSMResource[T]] struct {
 	opts                    []buildOption
 	maxConcurrentReconciles int
 	reconcilerOptions       fsmtypes.ReconcilerOptions[T, Obj]
+	conditionFilter         func(client.Object) bool
 
 	// skipNameValidation is used to skip name validation for the controller,
 	// should only be used for testing purposes.
@@ -145,6 +146,17 @@ func (b *Builder[T, Obj]) WithControllerHandle(fn ControllerFunc) *Builder[T, Ob
 // and before the object is deleted from kubernetes.
 func (b *Builder[T, Obj]) WithFinalizerState(state *fsmtypes.State[Obj]) *Builder[T, Obj] {
 	b.finalizerState = state
+	return b
+}
+
+// WithConditionMetricsFromCache makes Build export readiness and custom conditions
+// from the manager's cache on each scrape, even before the first reconcile.
+// Pass nil to include all owned objects or supply an object filter for controllers
+// that watch only a subset. Event predicates cannot be replayed on a snapshot.
+func (b *Builder[T, Obj]) WithConditionMetricsFromCache(include func(Obj) bool) *Builder[T, Obj] {
+	b.conditionFilter = func(obj client.Object) bool {
+		return include == nil || include(obj.(Obj))
+	}
 	return b
 }
 
@@ -353,6 +365,9 @@ func (b *Builder[T, Obj]) Build() SetupFunc {
 		}
 
 		metrics.InitializeForGVK(objGVK.GroupVersionKind())
+		if b.conditionFilter != nil {
+			return metrics.CollectConditionsFromCache(mgr, b.obj, b.reconcilerOptions.MetricsOptions, b.conditionFilter)
+		}
 
 		return nil
 	}
