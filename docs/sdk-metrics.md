@@ -72,6 +72,30 @@ achilles_resource_readiness{
 } 1                                   // value of 1 means a status condition of the labelled status and type exists, 0 if it doesn't exist
 ```
 
+#### Reading conditions from the informer cache
+
+By default, an object's series first appear after the controller reconciles it. On a restart,
+a busy controller can take minutes to report every object. To report persisted conditions as soon
+as the leader's informer has synced, call `WithConditionMetricsFromCache(nil)` on the FSM builder
+before `Build()`. This setting applies to Ready and the configured condition types for this kind.
+Objects without a recorded condition report Unknown. Terminating objects report Deleted and objects
+removed from the cache disappear on the next scrape.
+
+The collector checks shard ownership on every scrape. If an event filter restricts the controller
+to part of the cache, specify the object filter explicitly. An event predicate can depend on the
+previous version of the object, which a snapshot does not contain.
+
+```go
+builder.WithConditionMetricsFromCache(func(obj *v1alpha1.Foobar) bool {
+	return obj.GetLabels()["team"] == "storage"
+})
+```
+
+Each scrape lists the watched kind in the local cache, with no additional API server requests.
+The cost grows with the number and size of cached objects. A recent write may be visible only
+after the informer receives it. If a list fails, the collector omits that kind for this scrape
+and increments `achilles_condition_collection_errors_total` with group, version and kind labels.
+
 ### **`achilles_trigger`**
 
 This metric is a counter that provides insight into the events triggering your controller's reconcilers. It allows operators to reason

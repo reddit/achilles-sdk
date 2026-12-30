@@ -20,7 +20,7 @@ const (
 
 // Sink is a prometheus metrics sink for standard achilles metrics.
 type Sink struct {
-	readinessGauge              *prometheus.GaugeVec
+	readinessGauge              *conditionCollector
 	triggerCounter              *prometheus.CounterVec
 	stateDurationHistogram      *prometheus.HistogramVec
 	suspendGauge                *prometheus.GaugeVec
@@ -31,13 +31,7 @@ type Sink struct {
 // NewSink returns a new achilles metrics Sink.
 func NewSink() *Sink {
 	return &Sink{
-		readinessGauge: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "achilles_resource_readiness",
-				Help: "The status condition of type \"Ready\" for an Achilles resource.",
-			},
-			conditionGaugeLabel{}.names(),
-		),
+		readinessGauge: newConditionCollector(),
 		triggerCounter: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "achilles_trigger",
@@ -83,6 +77,7 @@ func NewSink() *Sink {
 // Reset resets all metrics.
 func (r *Sink) Reset() {
 	r.readinessGauge.Reset()
+	r.readinessGauge.listErrors.Reset()
 	r.triggerCounter.Reset()
 	r.stateDurationHistogram.Reset()
 	r.suspendGauge.Reset()
@@ -94,6 +89,7 @@ func (r *Sink) Reset() {
 func (r *Sink) Collectors() []prometheus.Collector {
 	return []prometheus.Collector{
 		r.readinessGauge,
+		r.readinessGauge.listErrors,
 		r.triggerCounter,
 		r.stateDurationHistogram,
 		r.suspendGauge,
@@ -110,6 +106,16 @@ func (r *Sink) RecordCondition(
 	condition api.Condition,
 	deleted bool,
 ) {
+	if r.readinessGauge.fromCache(gvk) {
+		return
+	}
+	conditionSamples(ref, gvk, condition, deleted, func(value float64, labels []string) {
+		r.readinessGauge.WithLabelValues(labels...).Set(value)
+	})
+}
+
+// Keep the one-hot encoding identical for reconciled and cache-backed conditions.
+func conditionSamples(ref client.ObjectKey, gvk schema.GroupVersionKind, condition api.Condition, deleted bool, emit func(float64, []string)) {
 	for _, status := range []string{
 		string(metav1.ConditionTrue),
 		string(metav1.ConditionFalse),
@@ -126,7 +132,7 @@ func (r *Sink) RecordCondition(
 				value = 1
 			}
 		}
-		r.readinessGauge.WithLabelValues(
+		emit(value,
 			conditionGaugeLabel{
 				group:         gvk.Group,
 				version:       gvk.Version,
@@ -135,8 +141,8 @@ func (r *Sink) RecordCondition(
 				namespace:     ref.Namespace,
 				conditionType: condition.Type.String(),
 				status:        status,
-			}.values()...,
-		).Set(value)
+			}.values(),
+		)
 	}
 }
 
