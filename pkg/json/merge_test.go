@@ -27,6 +27,18 @@ func TestMergeMaps(t *testing.T) {
 			},
 		},
 		{
+			name:     "merge object over JSON null",
+			a:        &apiextensionsv1.JSON{Raw: []byte(`null`)},
+			b:        &apiextensionsv1.JSON{Raw: []byte(`{"replicas":3}`)},
+			expected: &apiextensionsv1.JSON{Raw: []byte(`{"replicas":3}`)},
+		},
+		{
+			name:     "JSON null does not overwrite an object",
+			a:        &apiextensionsv1.JSON{Raw: []byte(`{"replicas":3}`)},
+			b:        &apiextensionsv1.JSON{Raw: []byte(`null`)},
+			expected: &apiextensionsv1.JSON{Raw: []byte(`{"replicas":3}`)},
+		},
+		{
 			name: "handle nil first arg",
 			a:    nil,
 			b: &apiextensionsv1.JSON{
